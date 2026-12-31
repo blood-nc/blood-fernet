@@ -1,0 +1,198 @@
+/// Fernet symmetric authenticated tokens: the Python `cryptography.fernet` format in pure Blood.
+///
+/// A token is URL-safe base64 (with padding) of:
+/// `0x80 || timestamp (8 bytes, big-endian seconds) || IV (16) || AES-128-CBC(PKCS7(plain)) || HMAC-SHA256 (32)`
+/// where HMAC-SHA256 uses the first 16 bytes of the 32-byte key and AES-128 the last 16.
+namespace fernet
+
+/// Something a key or token operation rejected.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A key was not 32 bytes, not 44 characters of URL-safe base64, or a token was invalid.
+    InvalidKey
+    /// The token is malformed, its version is not 0x80, its HMAC does not verify, or its padding is bad.
+    InvalidToken
+    /// The token's timestamp is older than the allowed TTL.
+    Expired
+}
+
+@derive(Copy)
+/// A 32-byte Fernet key: 16 bytes of signing key followed by 16 bytes of encryption key
+/// (`signing_key = key[:16]`, `encryption_key = key[16:]`, as in Python Fernet).
+pub struct Key {
+    raw: [u8; 32]
+}
+
+/// Build a key from exactly 32 raw bytes.
+pub fn Key.from_bytes(bytes: [u8]) -> Key fails { Error } {
+    if bytes.len() != 32 {
+        fail Error.InvalidKey
+    }
+    let raw: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        raw[i] = bytes[i]
+    }
+    Key { raw }
+}
+
+/// Derive a key from a passphrase by hashing its UTF-8 bytes with SHA-256.
+pub fn Key.from_passphrase(text: str) -> Key {
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    let raw: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        raw[i] = digest[i]
+    }
+    Key { raw }
+}
+
+/// Parse a 44-character URL-safe base64 key (32 bytes with one `=` pad).
+pub fn Key.from_base64(text: str) -> Key fails { Error } {
+    if text.len() != 44 {
+        fail Error.InvalidKey
+    }
+    let bytes = std.enc.base64_decode_vec(text, std.enc.Base64.Url) catch {
+        std.Malformed { .. } => fail Error.InvalidKey
+    }
+    Key.from_bytes(bytes)?
+}
+
+/// The key's 32 bytes.
+pub fn Key.to_bytes(k: Key) -> [u8; 32] {
+    k.raw
+}
+
+/// The key as 44-character URL-safe base64.
+pub fn Key.to_base64(k: Key) -> str {
+    std.enc.base64_str(k.raw, std.enc.Base64.Url)
+}
+
+// Python Fernet splits the key as `signing_key = key[:16]`, `encryption_key = key[16:]`.
+priv fn signing_key(k: Key) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = k.raw[i]
+    }
+    out
+}
+
+priv fn encryption_key(k: Key) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = k.raw[16 + i]
+    }
+    out
+}
+
+/// Encrypt `plain` with a fresh random 16-byte IV and the current wall-clock time.
+pub fn encrypt(key: Key, plain: [u8]) -> str needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    let ns = std.sys.Clock.wall().ns
+    let secs = if ns < 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+    encrypt_at(key, plain, secs)?
+}
+
+/// Encrypt `plain` with a fresh random 16-byte IV and the given Unix timestamp in seconds.
+pub fn encrypt_at(key: Key, plain: [u8], unix_secs: u64) -> str needs { std.sys.Random } fails { Error } {
+    let iv_vec = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => fail Error.InvalidToken
+    }
+    if iv_vec.len() != 16 {
+        fail Error.InvalidToken
+    }
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        iv[i] = iv_vec[i]
+    }
+    encrypt_with_iv(key, plain, unix_secs, iv)?
+}
+
+/// Encrypt `plain` with the given IV and timestamp; deterministic, mostly for tests.
+pub fn encrypt_with_iv(key: Key, plain: [u8], unix_secs: u64, iv: [u8; 16]) -> str fails { Error } {
+    let aes = Aes128.new(encryption_key(key))?
+    let padded = pkcs7_pad(plain)
+    let ct = Vec.with_capacity<u8>(padded.len())
+    aes.cbc_encrypt_into(iv, padded, mut ct)
+    let ts: [u8; 8] = [0; 8]
+    for i in 0..8 {
+        ts[i] = ((unix_secs >> ((7 - i) * 8)) & 0xff).to_u8()
+    }
+    // header || iv || ciphertext is the HMAC input
+    let body = Vec.with_capacity<u8>(1 + 8 + 16 + ct.len())
+    body.push(0x80)
+    for i in 0..8 {
+        body.push(ts[i])
+    }
+    for i in 0..16 {
+        body.push(iv[i])
+    }
+    for b in ct {
+        body.push(b)
+    }
+    let tag = std.crypto.hmac_sha256(signing_key(key), body)
+    for i in 0..32 {
+        body.push(tag[i])
+    }
+    std.enc.base64_str(body, std.enc.Base64.Url)
+}
+
+/// Decode a token into its timestamp and plaintext; checks version, HMAC, and padding.
+priv fn open(key: Key, token: str) -> (u64, Vec<u8>) fails { Error } {
+    let raw = std.enc.base64_decode_vec(token, std.enc.Base64.Url) catch {
+        std.Malformed { .. } => fail Error.InvalidToken
+    }
+    // 1 version + 8 timestamp + 16 iv + >= 16 ciphertext + 32 hmac
+    if raw.len() < 73 || raw.len() % 16 != 9 {
+        fail Error.InvalidToken
+    }
+    if raw[0] != 0x80 {
+        fail Error.InvalidToken
+    }
+    let body_len = raw.len() - 32
+    let body = raw.view_of()[0..body_len]
+    let tag = raw.view_of()[body_len..raw.len()]
+    if !std.crypto.hmac_sha256_verify(signing_key(key), body, tag) {
+        fail Error.InvalidToken
+    }
+    let ts: u64 = 0
+    for i in 0..8 {
+        ts = (ts << 8) | raw[1 + i].to_u64()
+    }
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        iv[i] = raw[9 + i]
+    }
+    let aes = Aes128.new(encryption_key(key))?
+    let ct = raw.view_of()[25..body_len]
+    let padded = Vec.with_capacity<u8>(ct.len())
+    aes.cbc_decrypt_into(iv, ct, mut padded)
+    let plain = pkcs7_unpad(padded)?
+    (ts, plain)
+}
+
+/// Verify and decrypt `token`. No expiry check is made.
+pub fn decrypt(key: Key, token: str) -> Vec<u8> fails { Error } {
+    let (_, plain) = open(key, token)?
+    plain
+}
+
+/// Verify and decrypt `token`, rejecting tokens older than `ttl_secs` relative to the wall clock.
+/// A `ttl_secs` of 0 disables the expiry check. A timestamp in the future is accepted, as in
+/// Python Fernet (expired when `timestamp + ttl < now`).
+pub fn decrypt_with_ttl(key: Key, token: str, ttl_secs: u64) -> Vec<u8> needs { std.sys.Clock } fails { Error } {
+    let (ts, plain) = open(key, token)?
+    if ttl_secs != 0 {
+        let ns = std.sys.Clock.wall().ns
+        let now = if ns < 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+        if ts + ttl_secs < now {
+            fail Error.Expired
+        }
+    }
+    plain
+}
+
+/// The timestamp embedded in a verified token, without decrypting it.
+pub fn extract_timestamp(key: Key, token: str) -> u64 fails { Error } {
+    let (ts, _) = open(key, token)?
+    ts
+}
+
+pub fn version() -> str { "0.1.0" }

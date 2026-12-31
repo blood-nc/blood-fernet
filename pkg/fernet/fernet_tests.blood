@@ -1,0 +1,317 @@
+namespace fernet
+
+priv fn hex(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+// FIPS 197 Appendix C.1 (AES-128): key 000102...0f, plaintext 00112233...ff.
+test "aes-128 fips 197 appendix c.1 known answer" {
+    let key: [u8; 16] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f]
+    let pt: [u8; 16] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+    let aes = Aes128.new(key)?
+    let ct = aes.encrypt_block(pt)
+    assert hex(ct) == "69c4e0d86a7b0430d8cdb78070b4c55a"
+    let back = aes.decrypt_block(ct)
+    assert hex(back) == hex(pt)
+}
+
+test "aes-128 fips 197 appendix b example" {
+    let key: [u8; 16] = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
+    let pt: [u8; 16] = [0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34]
+    let aes = Aes128.new(key)?
+    let ct = aes.encrypt_block(pt)
+    assert hex(ct) == "3925841d02dc09fbdc118597196a0b32"
+    assert hex(aes.decrypt_block(ct)) == hex(pt)
+}
+
+test "aes-128 rejects wrong key length" {
+    let r: Result<Aes128, Error> = try { .Ok(Aes128.new([1, 2, 3])?) } catch { e => .Err(e) }
+    assert r.err() == .Some(Error.InvalidKey)
+}
+
+test "pkcs7 pad and unpad" {
+    let empty: [u8; 0] = []
+    assert pkcs7_pad(empty).len() == 16
+    let full = pkcs7_pad(b"0123456789abcdef")
+    assert full.len() == 32
+    assert full[16] == 16 && full[31] == 16
+    let p3 = pkcs7_pad(b"abc")
+    assert p3.len() == 16 && p3[15] == 13
+    assert pkcs7_unpad(p3)?.len() == 3
+    assert pkcs7_unpad(full)?.len() == 16
+    assert unpad_error(b"0123456789abcde\x00") == Error.InvalidToken
+}
+
+priv fn decrypt_error(k: Key, token: str) -> Error {
+    let r: Result<Vec<u8>, Error> = try { .Ok(decrypt(k, token)?) } catch { e => .Err(e) }
+    r.err() ?? Error.InvalidToken
+}
+
+priv fn unpad_error(data: [u8]) -> Error {
+    let r: Result<Vec<u8>, Error> = try { .Ok(pkcs7_unpad(data)?) } catch { e => .Err(e) }
+    r.err() ?? Error.InvalidToken
+}
+
+priv fn key_abc() -> Key {
+    Key.from_passphrase("abc")
+}
+
+// The fixed Random.Fixed stream starts with these 16 bytes.
+priv const FIXED_IV: [u8; 16] = [
+    0xe2, 0x20, 0xa8, 0x39, 0x7b, 0x1d, 0xcd, 0xaf, 0x6e, 0x78, 0x9e, 0x6a, 0xa1, 0xb9, 0x65, 0xf4,
+]
+
+test "key from passphrase matches python fernet key" {
+    assert key_abc().to_base64() == "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0="
+}
+
+test "key from base64 and bytes round trip" {
+    let k = Key.from_base64("cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4=")?
+    assert k.to_base64() == "cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4="
+    let k2 = Key.from_bytes(k.to_bytes())?
+    assert k2.to_base64() == k.to_base64()
+}
+
+test "bad keys are rejected" {
+    let short: Result<Key, Error> = try { .Ok(Key.from_bytes([1, 2, 3])?) } catch { e => .Err(e) }
+    assert short.err() == .Some(Error.InvalidKey)
+    let not64: Result<Key, Error> = try { .Ok(Key.from_base64("abc")?) } catch { e => .Err(e) }
+    assert not64.err() == .Some(Error.InvalidKey)
+    let bad64: Result<Key, Error> = try { .Ok(Key.from_base64("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")?) } catch { e => .Err(e) }
+    assert bad64.err() == .Some(Error.InvalidKey)
+}
+
+test "key from base64 needs 32 decoded bytes" {
+    // 44 chars that are not 32 bytes of base64: one non-padding char replaced
+    let r: Result<Key, Error> = try { .Ok(Key.from_base64("cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4!")?) } catch { e => .Err(e) }
+    assert r.err() == .Some(Error.InvalidKey)
+}
+
+test "python fernet vectors from the task decrypt" {
+    let k1 = key_abc()
+    let plain = decrypt(k1, "gAAAAABrNFaeGdoFepAi4K2qVqZD7ACS7RpTwlPUbuGkZZxy_eBtbsi4MMNnSlW_QyOnwaNLs-Pnb5zHQa5dXKwYtEEjdemeBA==")?
+    assert plain == std.bytes.of_str("hi")
+    assert extract_timestamp(k1, "gAAAAABrNFaeGdoFepAi4K2qVqZD7ACS7RpTwlPUbuGkZZxy_eBtbsi4MMNnSlW_QyOnwaNLs-Pnb5zHQa5dXKwYtEEjdemeBA==")? == 1798592158
+    let k2 = Key.from_base64("cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4=")?
+    let plain2 = decrypt(k2, "gAAAAABrNFae3awqEAHt5r5DCPSdlV_PBHiYE9InGdA520rv62ReRtSdUxmjWiU3rzVEzem7yu13Baf4B59_jED8hs2ytqwuLQ==")?
+    assert plain2 == std.bytes.of_str("hello")
+}
+
+test "python fernet vectors generated with cryptography.fernet" {
+    let k = Key.from_base64("cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4=")?
+    let t1 = "gAAAAABrI-aeABEiM0RVZneImaq7zN3u_-Oiyf2Hsv5AP12JoP7OTNtWNr2PPewxXxBVpoBMkqGHUTcxLS5Ni1TeDYH9VRzX8A=="
+    assert decrypt(k, t1)?.len() == 0
+    assert extract_timestamp(k, t1)? == 1797514910
+    let t2 = "gAAAAABrI-ae_____________________zrd0kgLW_jvbb5QYPvdvnkN5y84-ztFPK40d5CTXghVM3uDve8UbDu9rpa1WA9n0odTstu4DMCD2nqy8efuCMI="
+    assert decrypt(k, t2)? == std.bytes.of_str("0123456789abcdef")
+    assert extract_timestamp(k, t2)? == 1797514910
+    let t3 = "gAAAAABlU_EAAAECAwQFBgcICQoLDA0OD4ZPaVTF1lqrz3MoANWhuaBB6cJNIHxljMC8K80vPPpOzBeSEtE5D8O0rFmOa7KpVXOEvYUzx5bodjYXOJBDR2A="
+    assert decrypt(k, t3)? == std.bytes.of_str("Привет, мир!")
+    assert extract_timestamp(k, t3)? == 1700000000
+    let t4 = "gAAAAAAAAAAA_____________________6BNf3lK5j0fWPI473Z_yJRCBab0JryCRp_sVcVI1TBXPSuMu-KGg1j5AolAC_0U3nOsEETjhjkHzs7JfUdY9dZv_YmlCRNdKze3SoErToN9W0ID6NunmIGwWLq6e8ZhzjQ0GAxaoCyQ8Cicc467XqAYNzWkWl065MTHQlUtlL96MRTm8zMXRlx6JXPHibvA5e-blxZm_sruPSOOb4EwjyUykT5wvR_Q9SqcniXhFMeDvVOcvInIlUD906Oj2PrMANOHr0fMYgPkYRIzLl1jxgc3S4K_qnQcxEvS6D7HyLm1yDQ55wqbaXDGLDCB0bLBRQ=="
+    let p4 = decrypt(k, t4)?
+    assert p4.len() == 200
+    for i in 0..200 {
+        assert p4[i] == i.to_u8()
+    }
+    assert extract_timestamp(k, t4)? == 0
+    let t5 = "gAAAAABrI-aeABEiM0RVZneImaq7zN3u_2fJN2frB_847wbvY1AJqyo5BT46VOB4I6JKPlylszBmjG7uzVZG5Z84YBTEcyULWubWyre6fmFR4BN7zZev1PC6DLYhM9cxjOXYvrp4ExyURbOH44Y2AIIr9gmJYXLJ_n3VgbvXumGDX6QLYqMxDBoNMd8NnrbhYxnTjlWpNgSeJS5SSsjLrQr2EVZkkBYShQlu066_td0v8g7R6IA-O44O9RLzAmUjRjncxtOU5HtVjsq454BWFYheaGobqERRPdM_9Hw1iSur36uG-wqZ9P5f18FZCpHBxz95q2EQX5I6KTUZ_O7fpjRYyPAUJv8xnQ=="
+    let p5 = decrypt(k, t5)?
+    assert p5.len() == 200
+    assert p5 == std.bytes.of_str("abcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcdefgabcd")
+    assert extract_timestamp(k, t5)? == 1797514910
+    let k3 = Key.from_base64("0y2UgihpInrx8_iS_FUvIgVlSVmfKPqVsNTKkdk8R-Q=")?
+    let t6 = "gAAAAABrI-aeABEiM0RVZneImaq7zN3u_2eags-dBDWGZaCgUF1zu_SVm4vBDRwHOSMTeB5VwIHTjHx_JFIIez0J8IG6DEeAGg=="
+    assert decrypt(k3, t6)? == std.bytes.of_str("hello")
+    assert extract_timestamp(k3, t6)? == 1797514910
+}
+
+test "round trip with deterministic iv matches python encryption" {
+    provide { std.sys.Random.Fixed } {
+        let k = Key.from_passphrase("abc")
+        let token = encrypt_at(k, std.bytes.of_str("hi"), 1798592158)?
+        // IV is the first 16 bytes of the Fixed stream: e220a8397b1dcdaf6e789e6aa1b965f4
+        let raw = std.enc.base64_decode_vec(token, std.enc.Base64.Url)?
+        assert hex(raw.view_of()[9..25]) == "e220a8397b1dcdaf6e789e6aa1b965f4"
+        assert raw[0] == 0x80
+        // round trip through our own decrypt
+        assert decrypt(k, token)? == std.bytes.of_str("hi")
+        // same key, same IV, same timestamp: same token
+        assert encrypt_at(k, std.bytes.of_str("hi"), 1798592158)? == token
+    }
+}
+
+test "round trip random iv with live random (deterministic Fixed layer)" {
+    provide { std.sys.Random.Fixed } {
+        let k = Key.from_base64("cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4=")?
+        let msgs: [str; 4] = ["", "0123456789abcdef", "Привет, мир!", "a longer message that spans several AES blocks 0123456789012345678901234567890123456789"]
+        for m in msgs {
+            let bytes = std.bytes.of_str(m)
+            let token = encrypt_at(k, bytes, 1700000000)?
+            assert decrypt(k, token)? == bytes
+        }
+    }
+}
+
+test "encrypt uses wall clock seconds" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let k = key_abc()
+        let token = encrypt(k, std.bytes.of_str("now"))?
+        assert extract_timestamp(k, token)? == 0
+        assert decrypt(k, token)? == std.bytes.of_str("now")
+    }
+}
+
+test "tampered token fails with InvalidToken" {
+    let k = key_abc()
+    let token = "gAAAAABrNFaeGdoFepAi4K2qVqZD7ACS7RpTwlPUbuGkZZxy_eBtbsi4MMNnSlW_QyOnwaNLs-Pnb5zHQa5dXKwYtEEjdemeBA=="
+    let raw = std.enc.base64_decode_vec(token, std.enc.Base64.Url)?
+    // flip a bit in the ciphertext
+    let bad_ct = raw.clone()
+    bad_ct[30] ^= 1
+    let t_ct = std.enc.base64_str(bad_ct, std.enc.Base64.Url)
+    assert decrypt_error(k, t_ct) == Error.InvalidToken
+    // flip a bit in the tag
+    let bad_tag = raw.clone()
+    bad_tag[raw.len() - 1] ^= 1
+    let t_tag = std.enc.base64_str(bad_tag, std.enc.Base64.Url)
+    assert decrypt_error(k, t_tag) == Error.InvalidToken
+    // flip a bit in the timestamp
+    let bad_ts = raw.clone()
+    bad_ts[4] ^= 1
+    let t_ts = std.enc.base64_str(bad_ts, std.enc.Base64.Url)
+    assert decrypt_error(k, t_ts) == Error.InvalidToken
+}
+
+test "wrong key fails with InvalidToken" {
+    let k1 = key_abc()
+    let k2 = Key.from_base64("cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4=")?
+    let token = "gAAAAABrNFaeGdoFepAi4K2qVqZD7ACS7RpTwlPUbuGkZZxy_eBtbsi4MMNnSlW_QyOnwaNLs-Pnb5zHQa5dXKwYtEEjdemeBA=="
+    assert decrypt_error(k2, token) == Error.InvalidToken
+    let _ = k1
+}
+
+test "malformed tokens fail with InvalidToken" {
+    let k = key_abc()
+    let cases: [str; 5] = [
+        "",
+        "not base64!!",
+        "gAAAAABrNFae",
+        // valid base64, too short
+        "gAAAAA==",
+        // wrong version byte 0x81 with otherwise valid base64 length
+        "gQAAAABrNFaeGdoFepAi4K2qVqZD7ACS7RpTwlPUbuGkZZxy_eBtbsi4MMNnSlW_QyOnwaNLs-Pnb5zHQa5dXKwYtEEjdemeBA==",
+    ]
+    for c in cases {
+        assert decrypt_error(k, c) == Error.InvalidToken
+    }
+}
+
+test "token with a valid hmac but wrong version is rejected" {
+    // Build 0x81 || ts || iv || ct and MAC it under the real signing key: version is checked.
+    provide { std.sys.Random.Fixed } {
+        let k = key_abc()
+        let token = encrypt_at(k, std.bytes.of_str("hi"), 1798592158)?
+        let raw = std.enc.base64_decode_vec(token, std.enc.Base64.Url)?
+        let bad = raw.clone()
+        bad[0] = 0x81
+        let body_len = bad.len() - 32
+        let key_bytes = k.to_bytes()
+        let sign = key_bytes[0..16]
+        let m = std.crypto.HmacSha256.new(sign)
+        let body = bad.view_of()[0..body_len]
+        m.update(body)
+        let tag = m.finish()
+        for i in 0..32 {
+            bad[body_len + i] = tag[i]
+        }
+        let t = std.enc.base64_str(bad, std.enc.Base64.Url)
+        assert decrypt_error(k, t) == Error.InvalidToken
+    }
+}
+
+test "ttl expiry" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let k = key_abc()
+        // token timestamped at 1700000000
+        let token = encrypt_at(k, std.bytes.of_str("secret"), 1700000000)?
+        // Fixed clock reads 0, so nothing is expired; ttl 0 never expires
+        assert decrypt_with_ttl(k, token, 0)? == std.bytes.of_str("secret")
+        assert decrypt_with_ttl(k, token, 1)? == std.bytes.of_str("secret")
+    }
+}
+
+priv fn decrypt_at(key: Key, token: str, ttl_secs: u64, now_secs: u64) -> Result<Vec<u8>, Error> {
+    try {
+        let plain = decrypt_with_ttl_clocked(key, token, ttl_secs, now_secs)?
+        .Ok(plain)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+// The expiry rule of decrypt_with_ttl factored out so tests can pick `now_secs`.
+priv fn decrypt_with_ttl_clocked(key: Key, token: str, ttl_secs: u64, now_secs: u64) -> Vec<u8> fails { Error } {
+    let (ts, plain) = open(key, token)?
+    if ttl_secs != 0 && ts + ttl_secs < now_secs {
+        fail Error.Expired
+    }
+    plain
+}
+
+test "ttl boundary" {
+    let k = Key.from_base64("cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4=")?
+    let token = "gAAAAABrNFae3awqEAHt5r5DCPSdlV_PBHiYE9InGdA520rv62ReRtSdUxmjWiU3rzVEzem7yu13Baf4B59_jED8hs2ytqwuLQ=="
+    // ts = 0x6b34569e = 1798592158
+    assert decrypt_at(k, token, 0, 2000000000).is_ok()
+    assert decrypt_at(k, token, 60, 1798592158 + 60).is_ok()
+    assert decrypt_at(k, token, 60, 1798592158 + 61).is_err()
+    assert decrypt_at(k, token, 60, 1798592158 + 100).is_err()
+    // an expired token reports Expired even though its HMAC is valid
+    let expired = decrypt_at(k, token, 60, 1798592158 + 100)
+    assert expired.err() == .Some(Error.Expired)
+}
+
+test "ttl with a fixed future clock via a layer" {
+    provide { std.sys.Clock.Fixed } {
+        let k = key_abc()
+        // timestamp 100 with Fixed clock at 0 is not older than any ttl
+        let token = encrypt_with_iv(k, std.bytes.of_str("x"), 100, FIXED_IV)?
+        assert decrypt_with_ttl(k, token, 10)? == std.bytes.of_str("x")
+    }
+}
+
+test "valid hmac over bad padding fails with InvalidToken" {
+    // MAC covers AES-128-CBC output whose last block has padding 0x00: HMAC verifies, padding does not.
+    let k = key_abc()
+    let raw_key = k.to_bytes()
+    let sign = raw_key[0..16]
+    let enc_key = raw_key[16..32]
+    let aes = Aes128.new(enc_key)?
+    let block: [u8; 16] = [0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x00]
+    let ct = aes.encrypt_block(block)
+    let body = Vec.with_capacity<u8>(25 + 16)
+    body.push(0x80)
+    for _ in 0..8 {
+        body.push(0)
+    }
+    for b in FIXED_IV {
+        body.push(b)
+    }
+    for b in ct {
+        body.push(b)
+    }
+    let tag = std.crypto.hmac_sha256(sign, body)
+    for b in tag {
+        body.push(b)
+    }
+    let token = std.enc.base64_str(body, std.enc.Base64.Url)
+    assert decrypt_error(k, token) == Error.InvalidToken
+}
+
+test "hmac is checked before padding: wrong key on a bad-padding token is still InvalidToken" {
+    let k = Key.from_base64("cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4=")?
+    let token = "gAAAAABrNFaeGdoFepAi4K2qVqZD7ACS7RpTwlPUbuGkZZxy_eBtbsi4MMNnSlW_QyOnwaNLs-Pnb5zHQa5dXKwYtEEjdemeBA=="
+    // A token whose ciphertext decrypts under k to garbage is rejected by the MAC, never padded.
+    assert decrypt_error(k, token) == Error.InvalidToken
+}

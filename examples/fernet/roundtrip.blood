@@ -1,0 +1,19 @@
+namespace fernet_example
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    let key = fernet.Key.from_passphrase("correct horse battery staple")
+    let message = std.bytes.of_str("attack at dawn")
+    let token = fernet.encrypt(key, message) catch {
+        fernet.Error.InvalidKey => return 1
+        fernet.Error.InvalidToken => return 1
+        fernet.Error.Expired => return 1
+    }
+    let opened = fernet.decrypt(key, token) catch {
+        fernet.Error.InvalidKey => return 1
+        fernet.Error.InvalidToken => return 1
+        fernet.Error.Expired => return 1
+    }
+    std.sys.Stdio.write_out("token: $token\n") ?? return 1
+    std.sys.Stdio.write_out("plain: ${opened.to_str() ?? "<bad utf8>"}\n") ?? return 1
+    0
+}
