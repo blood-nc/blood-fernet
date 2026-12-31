@@ -10,10 +10,18 @@ The 32-byte key splits as in Python Fernet: the first 16 bytes sign (HMAC-SHA256
 16 encrypt (AES-128-CBC). AES-128 is implemented in the package (`aes.blood`); SHA-256,
 HMAC-SHA256, constant-time comparison and base64 come from `std`. No dependencies.
 
-## Requirement: Blood 0.0.26 (pre-alpha)
+## Requirement: Blood 0.0.29 (pre-alpha)
 
-Tested with `blood 0.0.26`. The crypto primitives of Blood are unaudited; this package is not
+Tested with `blood 0.0.29` on Linux x86-64 and macOS arm64. The crypto primitives of Blood are unaudited; this package is not
 for production use.
+
+## Install
+
+```sh
+blood pkg add github:blood-nc/blood-fernet@v0.1.1 --path=pkg/fernet
+```
+
+A community package; not affiliated with the Blood project.
 
 ## Example
 

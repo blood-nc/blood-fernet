@@ -195,4 +195,4 @@ pub fn extract_timestamp(key: Key, token: str) -> u64 fails { Error } {
     ts
 }
 
-pub fn version() -> str { "0.1.0" }
+pub fn version() -> str { "0.1.1" }

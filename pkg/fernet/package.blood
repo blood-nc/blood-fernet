@@ -1,6 +1,6 @@
 Package {
     name: "fernet"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Random, .Clock, .Stdio]
     test_caps: [.Random, .Clock, .Stdio]
 }
