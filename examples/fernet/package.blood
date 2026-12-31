@@ -1,5 +1,6 @@
 Package {
     name: "fernet_examples"
+    version: "0.1.0"
     caps: [.Random, .Clock, .Stdio]
     deps: [
         Dep { name: "fernet", caps: [.Clock, .Random] }
